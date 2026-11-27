@@ -3,14 +3,72 @@
 # and opens a ready-to-send email in classic Outlook.
 # All generated documents are labelled as fictional demonstration data.
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
+$ErrorActionPreference = 'Stop'
+
+# The launcher hides this window and captures stderr into %TEMP%\SureCoverTester.log,
+# then opens that log if we exit with a non-zero code. So: never fail quietly.
+function Write-ErrorLog([string]$What, $Err) {
+    $detail = if ($Err -is [System.Management.Automation.ErrorRecord]) { ($Err | Out-String) + $Err.ScriptStackTrace } else { [string]$Err }
+    [Console]::Error.WriteLine("[$(Get-Date -Format s)] $What`n$detail`n")
+}
+
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    Write-ErrorLog 'Cannot start' ("PowerShell on this computer runs in $($ExecutionContext.SessionState.LanguageMode) mode " +
+        '(usually set by IT policy), which blocks the window and Outlook automation this app needs. Ask IT to allow it, or run the app on another computer.')
+    exit 1
+}
+
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+} catch {
+    Write-ErrorLog 'Cannot load Windows Forms' $_
+    exit 1
+}
+
+function Show-Error([string]$What, $Err) {
+    Write-ErrorLog $What $Err
+    $msg = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception.Message } else { [string]$Err }
+    [System.Windows.Forms.MessageBox]::Show("$What`n`n$msg`n`nDetails are logged in:`n$env:TEMP\SureCoverTester.log",
+        'SureCover Tester', 'OK', 'Error') | Out-Null
+}
+
+# Runs a button/event handler and shows any error instead of swallowing it.
+function Invoke-Safely([string]$What, [scriptblock]$Action) {
+    try { & $Action } catch { Show-Error $What $_ }
+}
 
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $Footer = 'Fictional demonstration data. Not a SureCover policy document.'
 $DefaultRecipient = 'claims@eeelkoizil.resend.app'
-$OutRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'SureCover tests'
+
+# Documents can be blocked (Controlled Folder Access, broken OneDrive redirect); fall back to LocalAppData.
+function Get-OutRoot {
+    $candidates = @(
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'SureCover tests'),
+        (Join-Path $env:LOCALAPPDATA 'SureCover tests')
+    )
+    foreach ($dir in $candidates) {
+        try {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $probe = Join-Path $dir ".write-test-$PID"
+            [System.IO.File]::WriteAllText($probe, 'ok'); Remove-Item $probe -Force
+            return $dir
+        } catch { Write-ErrorLog "Output folder not writable: $dir" $_ }
+    }
+    throw "No writable folder for generated files (tried: $($candidates -join '; '))."
+}
+$OutRoot = Get-OutRoot
+
+# Classic Outlook can be automated only if it is installed AND has a mail profile.
+# Without a profile, starting it via COM opens a hidden setup wizard and appears to hang.
+function Test-ClassicOutlook {
+    if (-not (Test-Path 'Registry::HKEY_CLASSES_ROOT\Outlook.Application\CLSID')) { return $false }
+    $profiles = @(Get-ChildItem 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Profiles' -ErrorAction SilentlyContinue)
+    return $profiles.Count -gt 0
+}
+$HasClassicOutlook = Test-ClassicOutlook
 
 $AllFiles = @(
     'claim-form.pdf',
@@ -254,19 +312,82 @@ function Invoke-Generate([bool]$Email) {
     $lblStatus.Text = "Saved to $folder"
 
     if (-not $Email) { Start-Process explorer.exe $folder; return }
-    try {
-        $ol = New-Object -ComObject Outlook.Application
-        $m = $ol.CreateItem(0)
-        $m.To = $tbTo2.Text
-        $m.Subject = $tbSubject.Text
-        $m.Body = $tbBody.Text
-        foreach ($f in $AllFiles) { if ($include -contains $f) { [void]$m.Attachments.Add((Join-Path $folder $f)) } }
-        if ($chkSend.Checked) { $m.Send(); $lblStatus.Text = "Sent. Files in $folder" }
-        else { $m.Display(); $lblStatus.Text = "Email opened in Outlook. Files in $folder" }
-    } catch {
-        [System.Windows.Forms.MessageBox]::Show("Couldn't open classic Outlook:`n$($_.Exception.Message)`n`nThe files and email.txt are in:`n$folder", 'SureCover Tester') | Out-Null
-        Start-Process explorer.exe $folder
+    $outlookError = $null
+    $attachments = @($AllFiles | Where-Object { $include -contains $_ } | ForEach-Object { Join-Path $folder $_ })
+
+    if ($HasClassicOutlook) {
+        try {
+            $wasRunning = [bool](Get-Process OUTLOOK -ErrorAction SilentlyContinue)
+            $ol = New-Object -ComObject Outlook.Application
+            $m = $ol.CreateItem(0)
+            $m.To = $tbTo2.Text
+            $m.Subject = $tbSubject.Text
+            $m.Body = $tbBody.Text
+            foreach ($a in $attachments) { [void]$m.Attachments.Add($a) }
+            if ($chkSend.Checked) {
+                $m.Send()
+                # If we had to start Outlook in the background, push the Outbox now or the mail can sit there unsent.
+                if (-not $wasRunning) { try { $ol.Session.SendAndReceive($false) } catch { Write-ErrorLog 'SendAndReceive failed' $_ } }
+                $lblStatus.Text = "Sent from Outlook (check its Outbox if it doesn't arrive). Files in $folder"
+            } else {
+                $m.Display(); $lblStatus.Text = "Email opened in Outlook. Files in $folder"
+            }
+            return
+        } catch {
+            Write-ErrorLog 'Classic Outlook automation failed; falling back to .eml draft' $_
+            $outlookError = $_.Exception.Message
+        }
     }
+
+    # Fallback for new Outlook / other mail apps: an .eml draft with the attachments, opened by the default mail app.
+    $eml = Join-Path $folder 'email.eml'
+    Write-Eml $eml $tbTo2.Text $tbSubject.Text $tbBody.Text $attachments
+    $why = if ($outlookError) { "Classic Outlook failed ($outlookError), so" } else { 'Classic Outlook is not set up on this computer, so' }
+    $opened = $true
+    try { Start-Process $eml } catch { $opened = $false; Write-ErrorLog 'Could not open email.eml' $_ }
+    Start-Process explorer.exe $folder
+    if ($opened) {
+        $lblStatus.Text = "Draft email.eml opened in your mail app. Files in $folder"
+        [System.Windows.Forms.MessageBox]::Show("$why the email was saved as email.eml and opened in your default mail app.`n`n" +
+            "If it opens as a draft, review and send it.`nIf it opens read-only, create a new email to $($tbTo2.Text), " +
+            "copy the subject and text from email.txt, and drag the files from the folder that just opened.",
+            'SureCover Tester') | Out-Null
+    } else {
+        $lblStatus.Text = "No mail app for .eml files. Files in $folder"
+        [System.Windows.Forms.MessageBox]::Show("$why the email was saved as email.eml, but no app on this computer opens .eml files.`n`n" +
+            "Create a new email to $($tbTo2.Text), copy the subject and text from email.txt, and drag the files from the folder that just opened.",
+            'SureCover Tester') | Out-Null
+    }
+}
+
+function Write-Eml([string]$Path, [string]$To, [string]$Subject, [string]$Body, [string[]]$Files) {
+    $b64 = { param([byte[]]$bytes) [Convert]::ToBase64String($bytes, 'InsertLineBreaks') }
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $boundary = 'SureCover-' + [guid]::NewGuid().ToString('N')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("To: $To")
+    $lines.Add('Subject: =?utf-8?B?' + [Convert]::ToBase64String($utf8.GetBytes($Subject)) + '?=')
+    $lines.Add('X-Unsent: 1')   # opens as an editable draft in Outlook / Windows mail apps
+    $lines.Add('MIME-Version: 1.0')
+    $lines.Add("Content-Type: multipart/mixed; boundary=`"$boundary`"")
+    $lines.Add('')
+    $lines.Add("--$boundary")
+    $lines.Add('Content-Type: text/plain; charset=utf-8')
+    $lines.Add('Content-Transfer-Encoding: base64')
+    $lines.Add('')
+    $lines.Add((& $b64 $utf8.GetBytes($Body)))
+    foreach ($f in $Files) {
+        $name = Split-Path $f -Leaf
+        $type = if ($name -like '*.png') { 'image/png' } else { 'application/pdf' }
+        $lines.Add("--$boundary")
+        $lines.Add("Content-Type: $type; name=`"$name`"")
+        $lines.Add('Content-Transfer-Encoding: base64')
+        $lines.Add("Content-Disposition: attachment; filename=`"$name`"")
+        $lines.Add('')
+        $lines.Add((& $b64 ([System.IO.File]::ReadAllBytes($f))))
+    }
+    $lines.Add("--$boundary--")
+    [System.IO.File]::WriteAllText($Path, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 }
 
 # ---------------------------------------------------------------- UI
@@ -350,16 +471,23 @@ $form.Controls.Add($btnMail)
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Location = '16,704'; $lblStatus.Size = New-Object System.Drawing.Size(710, 36)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
-$lblStatus.Text = "Files are saved under $OutRoot"
+$mailMode = if ($HasClassicOutlook) { 'Email via classic Outlook.' } else { 'Classic Outlook not found: email opens as an .eml draft in your default mail app.' }
+$lblStatus.Text = "Files are saved under $OutRoot`r`n$mailMode"
 $form.Controls.Add($lblStatus)
+if (-not $HasClassicOutlook) { $chkSend.Checked = $false; $chkSend.Enabled = $false; $chkSend.Text += ' - needs classic Outlook' }
 
-$cbPreset.Add_SelectedIndexChanged({ Set-Preset $cbPreset.Text })
-$btnRandom.Add_Click({ Set-RandomPerson })
-$btnText.Add_Click({ Update-EmailText })
-$chkUrgency.Add_CheckedChanged({ Update-EmailText })
-$btnFiles.Add_Click({ Invoke-Generate $false })
-$btnMail.Add_Click({ Invoke-Generate $true })
+$cbPreset.Add_SelectedIndexChanged({ Invoke-Safely 'Could not apply the test case.' { Set-Preset $cbPreset.Text } })
+$btnRandom.Add_Click({ Invoke-Safely 'Could not create a random person.' { Set-RandomPerson } })
+$btnText.Add_Click({ Invoke-Safely 'Could not refresh the email text.' { Update-EmailText } })
+$chkUrgency.Add_CheckedChanged({ Invoke-Safely 'Could not refresh the email text.' { Update-EmailText } })
+$btnFiles.Add_Click({ Invoke-Safely 'Could not generate the files.' { Invoke-Generate $false } })
+$btnMail.Add_Click({ Invoke-Safely 'Could not generate the files or the email.' { Invoke-Generate $true } })
 
-Set-RandomPerson
-$cbPreset.SelectedIndex = 0
-[void]$form.ShowDialog()
+try {
+    Set-RandomPerson
+    $cbPreset.SelectedIndex = 0
+    [void]$form.ShowDialog()
+} catch {
+    Show-Error 'SureCover Tester stopped unexpectedly.' $_
+    exit 1
+}

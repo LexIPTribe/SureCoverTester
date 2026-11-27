@@ -316,33 +316,34 @@ function Invoke-Generate([bool]$Email) {
     $attachments = @($AllFiles | Where-Object { $include -contains $_ } | ForEach-Object { Join-Path $folder $_ })
 
     if ($HasClassicOutlook) {
-        try {
-            $wasRunning = [bool](Get-Process OUTLOOK -ErrorAction SilentlyContinue)
-            $ol = New-Object -ComObject Outlook.Application
-            $m = $ol.CreateItem(0)
-            $m.To = $tbTo2.Text
-            $m.Subject = $tbSubject.Text
-            $m.Body = $tbBody.Text
-            foreach ($a in $attachments) { [void]$m.Attachments.Add($a) }
-            if ($chkSend.Checked) {
-                $m.Send()
-                # If we had to start Outlook in the background, push the Outbox now or the mail can sit there unsent.
-                if (-not $wasRunning) { try { $ol.Session.SendAndReceive($false) } catch { Write-ErrorLog 'SendAndReceive failed' $_ } }
-                $lblStatus.Text = "Sent from Outlook (check its Outbox if it doesn't arrive). Files in $folder"
-            } else {
-                $m.Display(); $lblStatus.Text = "Email opened in Outlook. Files in $folder"
+        $wasRunning = [bool](Get-Process OUTLOOK -ErrorAction SilentlyContinue)
+        $deadline = (Get-Date).AddSeconds(30)
+        while ($true) {
+            try {
+                Send-ViaOutlook $attachments $wasRunning $folder
+                return
+            } catch {
+                if ((Test-OutlookBusy $_.Exception) -and (Get-Date) -lt $deadline) {
+                    # Outlook is starting up, syncing or showing a dialog: it refuses calls for a while. Wait and retry.
+                    $lblStatus.Text = 'Outlook is busy (starting up or showing a dialog). Retrying for up to 30 seconds...'
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 750
+                    continue
+                }
+                Write-ErrorLog 'Classic Outlook automation failed; falling back to .eml draft' $_
+                $outlookError = $_.Exception.Message
+                if (Test-OutlookBusy $_.Exception) {
+                    $outlookError = 'it stayed busy for 30 seconds. Wait a moment and try again; if it keeps happening, open classic Outlook once and close any prompt it shows'
+                }
+                break
             }
-            return
-        } catch {
-            Write-ErrorLog 'Classic Outlook automation failed; falling back to .eml draft' $_
-            $outlookError = $_.Exception.Message
         }
     }
 
     # Fallback for new Outlook / other mail apps: an .eml draft with the attachments, opened by the default mail app.
     $eml = Join-Path $folder 'email.eml'
     Write-Eml $eml $tbTo2.Text $tbSubject.Text $tbBody.Text $attachments
-    $why = if ($outlookError) { "Classic Outlook failed ($outlookError), so" } else { 'Classic Outlook is not set up on this computer, so' }
+    $why = if ($outlookError) { "Classic Outlook (which this app drives in the background, even if you use new Outlook) did not respond: $outlookError. So" } else { 'Classic Outlook is not set up on this computer, so' }
     $opened = $true
     try { Start-Process $eml } catch { $opened = $false; Write-ErrorLog 'Could not open email.eml' $_ }
     Start-Process explorer.exe $folder
@@ -357,6 +358,49 @@ function Invoke-Generate([bool]$Email) {
         [System.Windows.Forms.MessageBox]::Show("$why the email was saved as email.eml, but no app on this computer opens .eml files.`n`n" +
             "Create a new email to $($tbTo2.Text), copy the subject and text from email.txt, and drag the files from the folder that just opened.",
             'SureCover Tester') | Out-Null
+    }
+}
+
+# RPC_E_CALL_REJECTED / RPC_E_SERVERCALL_RETRYLATER: Outlook is alive but not accepting calls right now.
+function Test-OutlookBusy($Exception) {
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e.HResult -in @(-2147418111, -2147417846)) { return $true }
+        if ($e.Message -match '0x80010001|0x8001010A') { return $true }
+    }
+    return $false
+}
+
+function Send-ViaOutlook([string[]]$Attachments, [bool]$WasRunning, [string]$Folder) {
+    $ol = New-Object -ComObject Outlook.Application
+    $m = $ol.CreateItem(0)
+    $m.To = $tbTo2.Text
+    $m.Subject = $tbSubject.Text
+    $m.Body = $tbBody.Text
+    foreach ($a in $Attachments) { [void]$m.Attachments.Add($a) }
+    if ($chkSend.Checked) {
+        $m.Send()
+        $lblStatus.Text = "Sent from Outlook (check its Outbox if it doesn't arrive). Files in $Folder"
+        # If we started Outlook in the background, it has no window to keep it alive: push the Outbox and hold on to
+        # Outlook until the mail has left, otherwise it can sit unsent and the next click hits a busy Outlook.
+        if (-not $WasRunning) {
+            try {
+                $outbox = $ol.Session.GetDefaultFolder(4)   # olFolderOutbox
+                $ol.Session.SendAndReceive($false)
+                $until = (Get-Date).AddSeconds(30)
+                while ($outbox.Items.Count -gt 0 -and (Get-Date) -lt $until) {
+                    $lblStatus.Text = 'Sending from Outlook in the background...'
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 500
+                }
+                if ($outbox.Items.Count -gt 0) {
+                    $lblStatus.Text = "Queued in Outlook's Outbox; open Outlook if it doesn't send. Files in $Folder"
+                } else {
+                    $lblStatus.Text = "Sent from Outlook. Files in $Folder"
+                }
+            } catch { Write-ErrorLog 'Waiting for the Outbox failed' $_ }
+        }
+    } else {
+        $m.Display(); $lblStatus.Text = "Email opened in Outlook. Files in $Folder"
     }
 }
 
@@ -471,7 +515,7 @@ $form.Controls.Add($btnMail)
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Location = '16,704'; $lblStatus.Size = New-Object System.Drawing.Size(710, 36)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
-$mailMode = if ($HasClassicOutlook) { 'Email via classic Outlook.' } else { 'Classic Outlook not found: email opens as an .eml draft in your default mail app.' }
+$mailMode = if ($HasClassicOutlook) { 'Email via classic Outlook (runs in the background, even if you use new Outlook).' } else { 'Classic Outlook not found: email opens as an .eml draft in your default mail app.' }
 $lblStatus.Text = "Files are saved under $OutRoot`r`n$mailMode"
 $form.Controls.Add($lblStatus)
 if (-not $HasClassicOutlook) { $chkSend.Checked = $false; $chkSend.Enabled = $false; $chkSend.Text += ' - needs classic Outlook' }
